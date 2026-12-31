@@ -92,19 +92,25 @@ impl App {
             }
             let every = egui::ComboBox::from_id_salt("every").selected_text(format!("every {} min", self.every)).width(100.0).show_ui(ui, |ui| {
                 for minutes in EVERY {
-                    if ui.selectable_value(&mut self.every, minutes, format!("every {minutes} min")).changed() && self.watching {
+                    let choice = ui.selectable_value(&mut self.every, minutes, format!("every {minutes} min"));
+                    if choice.changed() && self.watching {
                         self.watch(true);
+                    }
+                    if choice.clicked() {
+                        ui.close(); // a mouse click closes the list by itself, Enter does not
                     }
                 }
             });
-            say(&every.response, Role::ComboBox, format!("Watch every {} minutes", self.every));
+            say(&every.response, Role::ComboBox, format!("Watch every {} min", self.every));
             ui.separator();
             let name = |i: usize, app: &App| app.cards.get(i).map_or("no network".into(), |c| format!("{}, {}", clean(&c.name, 30), c.range));
             let mut chosen = self.card;
             ui.add_enabled_ui(!busy && !self.watching, |ui| {
                 let network = egui::ComboBox::from_id_salt("network").selected_text(name(self.card, self)).width(240.0).show_ui(ui, |ui| {
                     for i in 0..self.cards.len() {
-                        ui.selectable_value(&mut chosen, i, name(i, self));
+                        if ui.selectable_value(&mut chosen, i, name(i, self)).clicked() {
+                            ui.close();
+                        }
                     }
                 });
                 say(&network.response, Role::ComboBox, format!("Network: {}", name(self.card, self)));

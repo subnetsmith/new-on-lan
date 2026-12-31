@@ -197,7 +197,7 @@ impl App {
         self.history = sample::history(time::now());
         self.pings = HashMap::from([(sample::SELECTED, sample::pings().into())]);
         self.selected = Some(sample::SELECTED);
-        self.status = ("These devices are made up. Press Scan to see your own.".into(), false);
+        self.status = ("These devices are made up. Press Scan to see your own.".into(), true);
     }
 
     fn file(&self, id: &str) -> Option<PathBuf> {
