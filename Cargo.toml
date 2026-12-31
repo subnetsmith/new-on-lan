@@ -1,0 +1,28 @@
+[package]
+name = "new-on-lan"
+version = "0.1.0"
+description = "Lists every device on your home network, remembers when each one was there, and flags new ones"
+license = "MIT"
+repository = "https://github.com/subnetsmith/new-on-lan"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+# the window. glow (OpenGL) instead of the default wgpu: a much smaller program, and it runs on old PCs
+eframe = { version = "=0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+
+# Windows' own calls for the address table and ping. eframe already brings this crate in.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Time"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# quick builds while developing: our code is barely optimised, the libraries are
+[profile.dev]
+debug = 0
+[profile.dev.package."*"]
+opt-level = 2
