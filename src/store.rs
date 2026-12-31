@@ -9,6 +9,12 @@ use std::path::Path;
 /// Two sightings this close together are one visit. Phones asleep miss a scan now and then,
 /// and without this every nap would look like leaving the house.
 pub const SAME_VISIT: i64 = 10 * 60;
+
+/// The same, for scans this many seconds apart: one missed scan must never end a visit.
+pub fn same_visit(every: i64) -> i64 {
+    SAME_VISIT.max(every * 5 / 2)
+}
+
 /// Older visits are dropped, so the file stays small.
 const MOST_VISITS: usize = 1000;
 const BIGGEST_FILE: u64 = 50_000_000;
@@ -20,20 +26,16 @@ pub struct Visit {
     pub to: i64,
 }
 
-/// Makes the last visit longer, or starts a new one. True when it started a new one.
-fn sighted(visits: &mut Vec<Visit>, at: i64) -> bool {
+/// Makes the last visit longer, or starts a new one.
+fn sighted(visits: &mut Vec<Visit>, at: i64, gap: i64) {
     match visits.last_mut() {
         // a clock set back must not make a visit end before it began
-        Some(last) if at - last.to <= SAME_VISIT => {
-            last.to = last.to.max(at);
-            false
-        }
+        Some(last) if at - last.to <= gap => last.to = last.to.max(at),
         _ => {
             visits.push(Visit { from: at, to: at });
             if visits.len() > MOST_VISITS {
                 visits.remove(0);
             }
-            true
         }
     }
 }
@@ -68,6 +70,14 @@ pub struct History {
     pub devices: BTreeMap<Mac, Device>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Event {
+    /// Seen for the first time ever.
+    New,
+    Came,
+    Left,
+}
+
 pub struct Seen {
     pub ip: Ipv4Addr,
     pub mac: Mac,
@@ -75,11 +85,11 @@ pub struct Seen {
 }
 
 impl History {
-    /// Adds the result of one scan. Returns the devices never seen before on this network.
+    /// Adds the result of one scan; `gap` is from `same_visit`. Returns the devices never seen before on this network.
     /// The first scan returns none: everything in it is simply what is already there.
-    pub fn add(&mut self, seen: &[Seen], at: i64) -> Vec<Mac> {
+    pub fn add(&mut self, seen: &[Seen], at: i64, gap: i64) -> Vec<Mac> {
         let first_scan = self.watched.is_empty();
-        sighted(&mut self.watched, at);
+        sighted(&mut self.watched, at, gap);
         let mut ips: BTreeMap<Mac, Vec<Ipv4Addr>> = BTreeMap::new();
         for s in seen {
             ips.entry(s.mac).or_default().push(s.ip);
@@ -94,7 +104,7 @@ impl History {
             });
             ips.sort();
             device.ips = ips;
-            sighted(&mut device.visits, at);
+            sighted(&mut device.visits, at, gap);
         }
         for s in seen {
             if let (Some(host), Some(device)) = (&s.host, self.devices.get_mut(&s.mac)) {
@@ -113,15 +123,22 @@ impl History {
         device.last() == self.last_scan()
     }
 
-    /// Every arrival and departure, newest first.
-    pub fn events(&self) -> Vec<(i64, Mac, bool)> {
+    /// Every arrival and departure that a scan saw happen, newest first. When scanning stops,
+    /// the visits stop too, but that does not mean anyone left; and a device that is there when
+    /// scanning starts again did not arrive at that moment.
+    pub fn events(&self) -> Vec<(i64, Mac, Event)> {
+        let period = |at: i64| self.watched.iter().find(|w| w.from <= at && at <= w.to);
+        let start = self.watched.first().map_or(0, |w| w.from);
         let mut events = Vec::new();
         for (mac, device) in &self.devices {
-            for visit in &device.visits {
-                events.push((visit.from, *mac, true));
-                // it has left once a visit can no longer be made longer
-                if self.last_scan() - visit.to > SAME_VISIT {
-                    events.push((visit.to, *mac, false));
+            for (i, visit) in device.visits.iter().enumerate() {
+                if i == 0 && visit.from == device.first && visit.from > start {
+                    events.push((visit.from, *mac, Event::New));
+                } else if period(visit.from).is_some_and(|w| w.from < visit.from) {
+                    events.push((visit.from, *mac, Event::Came));
+                }
+                if period(visit.to).is_some_and(|w| w.to - visit.to > SAME_VISIT) {
+                    events.push((visit.to, *mac, Event::Left));
                 }
             }
         }
@@ -234,27 +251,52 @@ mod tests {
     #[test]
     fn new_devices_and_visits() {
         let mut h = History::default();
-        assert_eq!(h.add(&[seen(A, 5)], 1000), []); // the first scan is the starting point
-        assert_eq!(h.add(&[seen(A, 5), seen(B, 6)], 1100), [B]);
-        assert_eq!(h.add(&[seen(B, 6)], 1200), []);
+        assert_eq!(h.add(&[seen(A, 5)], 1000, SAME_VISIT), []); // the first scan is the starting point
+        assert_eq!(h.add(&[seen(A, 5), seen(B, 6)], 1100, SAME_VISIT), [B]);
+        assert_eq!(h.add(&[seen(B, 6)], 1200, SAME_VISIT), []);
         assert!(h.devices[&A].known && !h.devices[&B].known);
         assert!(!h.is_here(&h.devices[&A]) && h.is_here(&h.devices[&B]));
         // A missed one scan: still the same visit
-        h.add(&[seen(A, 7), seen(B, 6)], 1300);
+        h.add(&[seen(A, 7), seen(B, 6)], 1300, SAME_VISIT);
         assert_eq!(h.devices[&A].visits, [Visit { from: 1000, to: 1300 }]);
         assert_eq!(h.devices[&A].ips, [Ipv4Addr::new(192, 168, 1, 7)]);
         // away for longer than SAME_VISIT: a second visit
         let later = 1300 + SAME_VISIT + 1;
-        h.add(&[seen(A, 7)], later);
+        h.add(&[seen(A, 7)], later, SAME_VISIT);
         assert_eq!(h.devices[&A].visits.len(), 2);
-        assert_eq!(h.events()[..3], [(later, A, true), (1300, B, false), (1300, A, false)]);
+    }
+
+    #[test]
+    fn events_are_only_what_was_seen() {
+        let mut h = History::default();
+        let mut scan = |macs: &[Mac], at| _ = h.add(&macs.iter().map(|m| seen(*m, m.0[5])).collect::<Vec<_>>(), at, SAME_VISIT);
+        // A is there throughout; B arrives at 1300 and is last seen at 1600
+        for at in (1000..4000).step_by(300) {
+            let b = (1300..=1600).contains(&at);
+            scan(if b { &[A, B] } else { &[A] }, at);
+        }
+        // the app is closed for a day; both are there when it opens again
+        scan(&[A, B], 90_000);
+        scan(&[A], 90_300);
+        assert_eq!(h.events(), [(1600, B, Event::Left), (1300, B, Event::New)]);
+    }
+
+    #[test]
+    fn slow_watching_is_one_visit() {
+        for every in crate::app::EVERY.map(|minutes| minutes as i64 * 60) {
+            let mut h = History::default();
+            for i in [0, 1, 3, 4] {
+                h.add(&[seen(A, 5)], 1000 + i * (every + 15), same_visit(every)); // one scan missed
+            }
+            assert_eq!((h.watched.len(), h.devices[&A].visits.len()), (1, 1), "every {every} s");
+        }
     }
 
     #[test]
     fn clock_set_back() {
         let mut h = History::default();
-        h.add(&[seen(A, 5)], 5000);
-        h.add(&[seen(A, 5)], 4000);
+        h.add(&[seen(A, 5)], 5000, SAME_VISIT);
+        h.add(&[seen(A, 5)], 4000, SAME_VISIT);
         assert_eq!(h.devices[&A].visits, [Visit { from: 5000, to: 5000 }]);
         assert!(h.is_here(&h.devices[&A]));
     }
@@ -262,7 +304,7 @@ mod tests {
     #[test]
     fn one_mac_with_many_addresses() {
         let mut h = History::default();
-        h.add(&[seen(A, 9), seen(A, 2)], 1000);
+        h.add(&[seen(A, 9), seen(A, 2)], 1000, SAME_VISIT);
         assert_eq!(h.devices.len(), 1);
         assert_eq!(h.devices[&A].ips.len(), 2);
         assert_eq!(h.devices[&A].visits.len(), 1);
@@ -271,7 +313,7 @@ mod tests {
     #[test]
     fn text_round_trip() {
         let mut h = History::default();
-        h.add(&[Seen { host: Some("ev\til\nname".into()), ..seen(A, 5) }, seen(B, 6)], 1000);
+        h.add(&[Seen { host: Some("ev\til\nname".into()), ..seen(A, 5) }, seen(B, 6)], 1000, SAME_VISIT);
         h.devices.get_mut(&B).unwrap().name = "Mum's phone, new".into();
         assert_eq!(h.devices[&A].host, "evilname");
         assert_eq!(History::from_text(&h.to_text()), Ok(h));
@@ -298,7 +340,7 @@ mod tests {
         let path = dir.join("a.tsv");
         assert_eq!(load(&path).unwrap(), (History::default(), None));
         let mut h = History::default();
-        h.add(&[seen(A, 5)], 1000);
+        h.add(&[seen(A, 5)], 1000, SAME_VISIT);
         save(&path, &h).unwrap();
         assert_eq!(load(&path).unwrap().0, h);
         fs::write(&path, [0xff, 0, 1, 2]).unwrap();

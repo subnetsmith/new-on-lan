@@ -87,9 +87,9 @@ pub fn presence(ui: &mut egui::Ui, history: &History, device: &Device, hours: i6
     let paint = ui.painter_at(outer);
     let rect = Rect::from_min_max(outer.min + vec2(1.0, 1.0), outer.max - vec2(1.0, 18.0));
     let bar = |(a, b): (f32, f32), top: f32, colour| {
-        let left = rect.left() + a * rect.width();
-        // a single sighting is a moment, but it must still be visible
-        let right = (rect.left() + b * rect.width()).max(left + 2.0);
+        // a single sighting is a moment, but it must still be visible, also at the very end
+        let left = rect.left() + a.min(1.0 - 3.0 / rect.width()) * rect.width();
+        let right = (rect.left() + b * rect.width()).max(left + 3.0);
         paint.rect_filled(Rect::from_min_max(Pos2::new(left, rect.top() + top), Pos2::new(right, rect.bottom())), 0.0, colour);
     };
     for part in history.watched.iter().filter_map(|w| part(w, from, to)) {
@@ -102,6 +102,9 @@ pub fn presence(ui: &mut egui::Ui, history: &History, device: &Device, hours: i6
     for (at, label) in ticks(from, to) {
         let x = rect.left() + (at - from) as f32 / (to - from) as f32 * rect.width();
         paint.vline(x, rect.bottom()..=rect.bottom() + 4.0, Stroke::new(1.0, c.edge));
+        if x < rect.left() + 18.0 || x > rect.right() - 18.0 {
+            continue; // the label would be cut off
+        }
         paint.text(Pos2::new(x, rect.bottom() + 4.0), Align2::CENTER_TOP, label, FontId::proportional(12.0), c.dim);
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Image, true, format!("Bar showing when this device was here in the last {hours} hours")));

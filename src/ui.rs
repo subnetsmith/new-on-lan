@@ -2,18 +2,24 @@
 use crate::app::{App, Column, Tab, EVERY, PINGS};
 use crate::ip::{clean, Mac};
 use crate::look::colours;
+use crate::store::Event;
 use crate::{graph, time, vendor};
 use eframe::egui::{self, accesskit::Role, vec2, Align, Align2, Color32, FontId, Key, Layout, Modifiers, Rect, RichText, Sense, WidgetInfo};
 
 const COLUMNS: [(Column, &str, f32); 6] = [
     (Column::Status, "", 52.0),
     (Column::Name, "Name", 170.0),
-    (Column::Ip, "IP address", 130.0),
+    (Column::Ip, "IP address", 134.0),
     (Column::Maker, "Maker", 170.0),
-    (Column::Mac, "MAC address", 140.0),
-    (Column::Last, "Last seen", 120.0),
+    (Column::Mac, "MAC address", 156.0),
+    (Column::Last, "Last seen", 136.0),
 ];
 const ROW: f32 = 24.0;
+
+/// Gives a screen reader words for something that has no text label.
+fn say(response: &egui::Response, role: Role, words: String) {
+    response.widget_info(|| WidgetInfo::labeled(role, response.enabled(), &words));
+}
 
 impl App {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
@@ -84,22 +90,24 @@ impl App {
             if ui.add_enabled(self.watching || self.current().is_some(), egui::Button::new(text)).on_hover_text("Scan again and again, for as long as this window is open").clicked() {
                 self.watch(!self.watching);
             }
-            egui::ComboBox::from_id_salt("every").selected_text(format!("every {} min", self.every)).width(100.0).show_ui(ui, |ui| {
+            let every = egui::ComboBox::from_id_salt("every").selected_text(format!("every {} min", self.every)).width(100.0).show_ui(ui, |ui| {
                 for minutes in EVERY {
                     if ui.selectable_value(&mut self.every, minutes, format!("every {minutes} min")).changed() && self.watching {
                         self.watch(true);
                     }
                 }
             });
+            say(&every.response, Role::ComboBox, format!("Watch every {} minutes", self.every));
             ui.separator();
             let name = |i: usize, app: &App| app.cards.get(i).map_or("no network".into(), |c| format!("{}, {}", clean(&c.name, 30), c.range));
             let mut chosen = self.card;
             ui.add_enabled_ui(!busy && !self.watching, |ui| {
-                egui::ComboBox::from_id_salt("network").selected_text(name(self.card, self)).width(240.0).show_ui(ui, |ui| {
+                let network = egui::ComboBox::from_id_salt("network").selected_text(name(self.card, self)).width(240.0).show_ui(ui, |ui| {
                     for i in 0..self.cards.len() {
                         ui.selectable_value(&mut chosen, i, name(i, self));
                     }
                 });
+                say(&network.response, Role::ComboBox, format!("Network: {}", name(self.card, self)));
             });
             if chosen != self.card {
                 self.card = chosen;
@@ -144,7 +152,7 @@ impl App {
             ui.selectable_value(&mut self.tab, Tab::Activity, "Activity");
             ui.separator();
             let box_ = egui::TextEdit::singleline(&mut self.filter).hint_text("Find a name, address or maker").desired_width(220.0).char_limit(100);
-            ui.add(box_);
+            say(&ui.add(box_), Role::TextInput, "Find".into());
             if self.history.devices.values().any(|d| !d.known) && ui.button("All new ones are fine").on_hover_text("Take the NEW mark off every device").clicked() {
                 self.history.devices.values_mut().for_each(|d| d.known = true);
                 self.changed = true;
@@ -238,14 +246,24 @@ impl App {
     fn activity(&mut self, ui: &mut egui::Ui) {
         let c = colours(ui);
         let wanted = self.filter.trim().to_lowercase();
-        let events: Vec<_> = self.history.events().into_iter().map(|(at, mac, came)| (at, mac, came, self.describe(mac))).filter(|e| e.3.to_lowercase().contains(&wanted)).collect();
-        ui.label(RichText::new("When devices came and went, newest first. Away means not seen for over 10 minutes.").color(c.dim));
+        let events: Vec<_> = self.history.events().into_iter().map(|(at, mac, event)| (at, mac, event, self.describe(mac))).filter(|e| e.3.to_lowercase().contains(&wanted)).collect();
+        let note = "Who came and went while scanning ran, newest first. \"Left\" is the last time it was seen, once over 10 minutes have passed.";
+        ui.label(RichText::new(note).color(c.dim));
+        if events.is_empty() {
+            ui.add_space(20.0);
+            ui.label(if wanted.is_empty() { "Nothing yet. Press Start watching and leave the window open." } else { "Nothing matches." });
+        }
         let mut pick = None;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW, events.len(), |ui, visible| {
-            for (at, mac, came, text) in &events[visible] {
+            for (at, mac, event, text) in &events[visible] {
+                let (word, colour) = match event {
+                    Event::New => ("NEW", c.new),
+                    Event::Came => ("came", c.here),
+                    Event::Left => ("left", c.dim),
+                };
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(time::full(*at)).monospace().color(c.dim));
-                    ui.add_sized([48.0, ROW - 6.0], egui::Label::new(RichText::new(if *came { "came" } else { "left" }).color(if *came { c.here } else { c.dim })));
+                    ui.add_sized([48.0, ROW - 6.0], egui::Label::new(RichText::new(word).color(colour)));
                     if ui.add(egui::Label::new(text).truncate().sense(Sense::click())).clicked() {
                         pick = Some(*mac);
                     }
@@ -387,9 +405,9 @@ impl App {
         let Some(form) = &mut self.export else { return };
         let c = colours(ui);
         let (mut save, mut close) = (false, false);
-        egui::Window::new("Export the device list").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
-            ui.label("Save as. End the name in .csv for a spreadsheet, or .json for a script.");
-            let edit = ui.add(egui::TextEdit::singleline(&mut form.path).desired_width(460.0).char_limit(1000));
+        egui::Window::new("Export the device list").collapsible(false).resizable(false).min_width(500.0).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+            let label = ui.label("Save as. End the name in .csv for a spreadsheet, or .json for a script.");
+            let edit = ui.add(egui::TextEdit::singleline(&mut form.path).desired_width(f32::INFINITY).char_limit(1000)).labelled_by(label.id);
             if edit.changed() {
                 form.exists = false;
                 form.error.clear();
