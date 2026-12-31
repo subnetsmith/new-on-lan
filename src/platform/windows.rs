@@ -75,7 +75,7 @@ pub fn interfaces() -> Result<Vec<Interface>, String> {
                     ip,
                     mac: mac(&c.PhysicalAddress, c.PhysicalAddressLength),
                     range,
-                    router: router.filter(|r| range.contains(*r)),
+                    router: router.filter(|r| r.is_private()),
                     dns: dns.clone(),
                 });
             }

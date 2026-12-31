@@ -84,7 +84,9 @@ pub fn scan(card: &Interface, expected: Option<&str>, progress: impl Fn(f32)) ->
         return Err(format!("{} now has a different router, so this is another network and was not scanned. Press Scan to start a list for it.", card.range));
     }
     let socket = socket(&card)?;
-    let addresses: Vec<Ipv4Addr> = card.range.addresses().into_iter().filter(|ip| *ip != card.ip).collect();
+    let mut addresses = card.range.addresses();
+    addresses.extend(card.router.filter(|r| !card.range.contains(*r)));
+    addresses.retain(|ip| *ip != card.ip);
     let mut here: HashMap<Ipv4Addr, Mac> = HashMap::new();
     for (i, batch) in addresses.chunks(BATCH).enumerate() {
         let part = |t: f32| progress(0.9 * (i * BATCH) as f32 / addresses.len() as f32 + 0.9 * t * batch.len() as f32 / addresses.len() as f32);
@@ -164,6 +166,19 @@ mod tests {
         assert_eq!(network_id(&card, None), "192.168.1.0-24");
         assert_eq!(network_id(&card, Mac::parse("00:00:5e:00:53:01")), "00-00-5e-00-53-01");
         assert_eq!(known_id(&card).as_deref(), Some("192.168.1.0-24"));
+    }
+
+    /// Scans the network this computer is on: cargo test real_scan -- --ignored --nocapture
+    #[test]
+    #[ignore = "sends packets"]
+    fn real_scan() {
+        let card = &platform::interfaces().unwrap()[0];
+        let start = Instant::now();
+        let scanned = scan(card, None, |_| {}).unwrap();
+        println!("{} devices in {:.1} s, {} with a name", scanned.seen.len(), start.elapsed().as_secs_f32(), scanned.seen.iter().filter(|s| s.host.is_some()).count());
+        assert!(scanned.seen.iter().any(|s| s.ip == card.ip));
+        assert!(card.router.is_none_or(|r| scanned.seen.iter().any(|s| s.ip == r)));
+        assert_eq!(known_id(card), Some(scanned.id));
     }
 
     #[test]

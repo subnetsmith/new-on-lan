@@ -123,7 +123,7 @@ pub fn interfaces() -> Result<Vec<Interface>, String> {
         .into_iter()
         .filter_map(|(name, ip, prefix, mac)| {
             let range = Range::around(ip, prefix)?;
-            let router = routers.iter().find(|(n, r)| *n == name && range.contains(*r)).map(|(_, r)| *r);
+            let router = routers.iter().find(|(n, r)| *n == name && r.is_private()).map(|(_, r)| *r);
             Some(Interface { name, ip, mac, range, router, dns: dns.clone() })
         })
         .collect();

@@ -181,7 +181,10 @@ impl App {
         if let Some(id) = scan::known_id(card).filter(|id| self.file(id).is_some_and(|f| f.exists())) {
             if self.load(&id) {
                 self.is_sample = false;
-                self.status = (format!("Last scan: {}. Press Scan for who is here now.", time::full(self.history.last_scan())), false);
+                // an empty history means it was damaged, and the status line already says so
+                if !self.history.watched.is_empty() {
+                    self.status = (format!("Last scan: {}. Press Scan for who is here now.", time::full(self.history.last_scan())), false);
+                }
             }
         } else {
             self.show_sample();
@@ -287,7 +290,7 @@ impl App {
         let now = time::now();
         time::set_offset(platform::time_offset());
         let first = self.history.watched.is_empty();
-        let new = self.history.add(&scanned.seen, now);
+        let new = self.history.add(&scanned.seen, now, store::same_visit(if self.watching { self.every as i64 * 60 } else { 0 }));
         self.changed = true;
         let here = self.history.devices.values().filter(|d| self.history.is_here(d)).count();
         let time = time::clock(now);
@@ -328,7 +331,7 @@ impl App {
             return None;
         }
         let ip = *self.history.devices.get(&self.selected?)?.ips.first()?;
-        self.current().is_some_and(|c| c.range.contains(ip)).then_some(ip)
+        self.current().is_some_and(|c| c.range.contains(ip) || c.router == Some(ip)).then_some(ip)
     }
 
     /// The devices to list, filtered and sorted.
@@ -413,9 +416,9 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    /// Runs before each frame, and also while the window is minimised, so watching goes on.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    /// Takes in what the scan and ping threads found, and starts the next scan when it is due.
+    fn catch_up(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.receive.try_recv() {
             match message {
                 Message::Progress(part) => self.scanning = Some(part),
@@ -456,6 +459,13 @@ impl eframe::App for App {
         }
         *self.target.lock().unwrap_or_else(|e| e.into_inner()) = self.ping_target();
     }
+}
+
+impl eframe::App for App {
+    /// Runs before each frame, and also while the window is minimised, so watching goes on.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.catch_up(ctx);
+    }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
@@ -466,5 +476,195 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save();
+    }
+}
+
+/// These press the real buttons of the real window code, without a screen: egui says where
+/// each button is (the same list a screen reader gets) and is then given clicks and keys.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Seen;
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2};
+
+    struct Window {
+        ctx: egui::Context,
+        app: App,
+        nodes: Vec<(String, Pos2)>,
+        dir: PathBuf,
+    }
+
+    impl Window {
+        /// The sample devices, treated as a real network that is saved in a folder of its own.
+        fn new(name: &str) -> Window {
+            let dir = std::env::temp_dir().join(format!("new-on-lan-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = App::new(&ctx, Args { screenshot: Some("unused".into()), ..Default::default() });
+            app.screenshot = None;
+            app.ping_paused = true; // tests send nothing
+            app.is_sample = false;
+            app.id = Some("test".into());
+            app.dir = Some(dir.clone());
+            app.selected = None;
+            let mut window = Window { ctx, app, nodes: vec![], dir };
+            window.frame(vec![]);
+            window
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 690.0))), events, ..Default::default() };
+            self.app.catch_up(&self.ctx);
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear(); // nothing is painted
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            self.nodes = nodes.iter().filter_map(|(_, n)| Some((n.label().or(n.value())?.to_string(), n.bounds()?))).map(|(l, b)| (l, Pos2::new((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0))).collect();
+        }
+
+        fn has(&self, label: &str) -> bool {
+            self.nodes.iter().any(|(l, _)| l.contains(label))
+        }
+
+        fn click(&mut self, label: &str) {
+            let exact = self.nodes.iter().find(|(l, _)| l == label);
+            let pos = exact.or_else(|| self.nodes.iter().find(|(l, _)| l.contains(label))).unwrap_or_else(|| panic!("no {label} in {:?}", self.nodes)).1;
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            for _ in 0..2 {
+                self.frame(vec![]); // what the click opened takes a moment to settle
+            }
+        }
+
+        fn key(&mut self, key: Key, modifiers: Modifiers) {
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);
+            self.frame(vec![]);
+        }
+
+        fn write(&mut self, text: &str) {
+            self.frame(vec![Event::Text(text.into())]);
+            self.frame(vec![]);
+        }
+
+        fn saved(&self) -> String {
+            fs::read_to_string(self.dir.join("test.tsv")).unwrap()
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn name_know_and_forget_a_device() {
+        let mut w = Window::new("name");
+        w.click("esp-00000a");
+        assert_eq!(w.app.selected, Some(Mac([0x24, 0x0a, 0xc4, 0, 0, 0x0a])));
+        w.click("I know this one");
+        assert!(!w.has("I know this one"), "{:?}", w.nodes);
+        assert!(w.saved().contains("\tknown\t192.168.1.87\tesp-00000a\t\n"), "{}", w.saved());
+        // the box is to the right of its label
+        let label = w.nodes.iter().find(|n| n.0 == "Your name for it").unwrap().1;
+        w.nodes.push(("the box".into(), label + egui::vec2(130.0, 0.0)));
+        w.click("the box");
+        w.write("Lamp, \"hall\"\t");
+        w.key(Key::Enter, Modifiers::NONE);
+        assert!(w.saved().contains("\tesp-00000a\tLamp, \"hall\"\n"), "{}", w.saved());
+        w.click("Forget...");
+        w.click("Keep");
+        assert!(w.has("Lamp"));
+        w.click("Forget...");
+        w.click("Delete");
+        assert!(!w.has("Lamp") && !w.saved().contains("24:0a:c4"));
+    }
+
+    #[test]
+    fn find_sort_and_keys() {
+        let mut w = Window::new("find");
+        w.click("Find");
+        w.write("pHONE");
+        assert_eq!(w.app.rows().len(), 2);
+        w.app.filter.clear();
+        w.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(w.app.rows()[0].0[5], 1);
+        w.click("Sort by IP address");
+        assert_eq!(w.app.rows()[0].0[5], 0x0a);
+        w.click("Sort by Status");
+        assert_eq!(w.app.rows()[0].0[5], 0x0a); // new ones first
+        w.click("Sort by IP address");
+        w.key(Key::Tab, Modifiers::NONE);
+        w.ctx.memory_mut(|m| if let Some(id) = m.focused() { m.surrender_focus(id) });
+        w.key(Key::ArrowDown, Modifiers::NONE);
+        w.key(Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(w.app.selected.unwrap().0[5], 2);
+        w.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(w.app.selected, None);
+        w.click("Activity");
+        assert!(w.has("NEW") && w.has("left"));
+        w.click("All new ones are fine");
+        assert!(w.app.history.devices.values().all(|d| d.known));
+    }
+
+    #[test]
+    fn export_asks_before_replacing() {
+        let mut w = Window::new("export");
+        w.key(Key::E, Modifiers::COMMAND);
+        let path = w.dir.join("list.csv");
+        w.app.export.as_mut().unwrap().path = path.display().to_string();
+        w.click("Save");
+        assert!(w.app.export.is_none() && fs::read_to_string(&path).unwrap().contains("Kitchen TV"));
+        fs::write(&path, "mine").unwrap();
+        w.click("Export...");
+        w.app.export.as_mut().unwrap().path = path.display().to_string();
+        w.app.write_export();
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+        w.click("Replace it");
+        assert!(w.app.export.is_none() && fs::read_to_string(&path).unwrap().contains("Kitchen TV"));
+        for (name, wrong) in [("list.txt", "End the name"), ("no/such/folder.json", "Cannot write")] {
+            w.click("Export...");
+            w.app.export.as_mut().unwrap().path = w.dir.join(name).display().to_string();
+            w.app.write_export();
+            assert!(w.app.export.as_ref().unwrap().error.contains(wrong));
+            w.key(Key::Escape, Modifiers::NONE);
+            assert!(w.app.export.is_none());
+        }
+    }
+
+    #[test]
+    fn scans_arrive_and_failures_are_shown() {
+        let mut w = Window::new("scan");
+        let seen = |mac: u8| Seen { ip: Ipv4Addr::new(192, 168, 1, mac), mac: Mac([0, 0, 0x5e, 0, 0x53, mac]), host: None };
+        w.app.send.send(Message::Done(Ok(Scanned { id: "test".into(), seen: vec![seen(7)] }))).unwrap();
+        w.frame(vec![]);
+        assert!(w.app.status.0.contains("New device: ICANN") && w.saved().contains("00:00:5e:00:53:07"), "{}", w.app.status.0);
+        w.app.send.send(Message::Done(Err("The router does not answer".into()))).unwrap();
+        w.frame(vec![]);
+        assert_eq!(w.app.status, ("The router does not answer".into(), true));
+        // another network gets a list and a file of its own, and its first scan marks nothing
+        w.app.send.send(Message::Done(Ok(Scanned { id: "other".into(), seen: vec![seen(8), seen(9)] }))).unwrap();
+        w.frame(vec![]);
+        assert_eq!((w.app.history.devices.len(), w.app.history.devices.values().filter(|d| !d.known).count()), (2, 0));
+        assert!(w.dir.join("other.tsv").exists() && !w.saved().contains("53:08"));
+    }
+
+    #[test]
+    fn a_history_that_cannot_be_read_is_left_alone() {
+        let mut w = Window::new("unreadable");
+        let file = w.dir.join("huge.tsv");
+        fs::File::create(&file).unwrap().set_len(60_000_000).unwrap();
+        w.app.watching = true;
+        w.app.scanning = Some(0.5);
+        w.app.send.send(Message::Done(Ok(Scanned { id: "huge".into(), seen: vec![] }))).unwrap();
+        w.frame(vec![]);
+        assert!(w.app.status.0.contains("over 50 MB") && !w.app.watching);
+        assert_eq!(fs::metadata(&file).unwrap().len(), 60_000_000);
     }
 }

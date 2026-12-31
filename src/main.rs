@@ -51,7 +51,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("new-on-lan").with_app_id("new-on-lan").with_inner_size([1120.0, 640.0]).with_min_inner_size([760.0, 420.0]),
+        viewport: egui::ViewportBuilder::default().with_title("new-on-lan").with_app_id("new-on-lan").with_inner_size([1200.0, 690.0]).with_min_inner_size([760.0, 420.0]),
         ..Default::default()
     };
     match eframe::run_native("new-on-lan", options, Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, args))))) {

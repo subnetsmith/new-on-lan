@@ -23,7 +23,7 @@ const ROWS: [Row; 10] = [
 
 pub const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 1);
 pub const OWN: Mac = Mac(ROWS[3].0);
-pub const SELECTED: Mac = Mac(ROWS[4].0);
+pub const SELECTED: Mac = Mac(ROWS[5].0);
 
 pub fn history(now: i64) -> History {
     let visits = |hours: &[f64]| -> Vec<Visit> {
@@ -41,7 +41,7 @@ pub fn history(now: i64) -> History {
     History { watched: visits(&[160.0, 61.0, 60.0, 0.0]), devices }
 }
 
-/// Five minutes of made-up ping times: a TV on Wi-Fi, with a rough patch.
+/// Five minutes of made-up ping times: a phone on Wi-Fi, with a rough patch.
 pub fn pings() -> Vec<Option<f32>> {
     let mut x = 7u32;
     (0..300)

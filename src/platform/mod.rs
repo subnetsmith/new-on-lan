@@ -22,6 +22,7 @@ pub struct Interface {
     pub mac: Option<Mac>,
     /// What a scan would cover.
     pub range: Range,
+    /// On a network wider than `range` this can lie outside it. It is asked all the same.
     pub router: Option<Ipv4Addr>,
     pub dns: Vec<Ipv4Addr>,
 }
